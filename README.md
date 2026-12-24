@@ -40,3 +40,7 @@ python-gobject, `systemd --user` and `notify-send`.
 - Each `key` makes your window lose focus for an instant. Typing is safe, but an open menu may close.
 - Games, canvases and drag-and-drop need a real mouse.
 - An agent using this acts as you, in your signed-in apps. Only give it to agents you trust with that.
+
+## License
+
+[MIT](LICENSE)
