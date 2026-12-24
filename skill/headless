@@ -1,0 +1,461 @@
+#!/usr/bin/python3 -W ignore
+"""Use the owner's real desktop apps without showing them, then hand a window over.
+
+  headless list                        every window: id, workspace, class, title
+  headless open <app or command...>    start it hidden (app name, .desktop id or a command line). An app the owner
+                                       already runs opens another window of itself: same profile, same sign-ins
+  headless see <win> [--find TEXT] [--all] [--shot FILE]
+                                       numbered elements of the window, and optionally a picture
+  headless shot <win> <file.png>       picture only
+  headless click <win> <n | x,y>       press element n, or the element at picture position x,y
+  headless type <win> <n> <text>       replace the text of element n ("-" reads stdin: use it for secrets)
+  headless type <win> <text>           type at the cursor, e.g. in a terminal (then: key <win> Return)
+  headless key <win> <keys...>         e.g. Return  CTRL+s  ALT+Left
+  headless show <win>... [--say TEXT]  bring window(s) to the owner's current workspace, without taking focus
+  headless show <win>... --on 5        put them on workspace 5 and take the owner there ("--on empty" picks a free one)
+  headless hide <win>...               put window(s) out of sight again
+  headless close <win>...              close hidden window(s) politely
+
+Hidden windows make no sound; `show` gives the sound back.
+<win> is an id from `list`, or part of a class or title that matches exactly one window.
+click/type/key/hide/close refuse the window the owner is using right now; --shared overrides.
+"""
+import json, os, re, subprocess, sys, time
+from pathlib import Path
+
+HIDDEN = "special:headless"
+CACHE = Path(os.environ["XDG_RUNTIME_DIR"]) / "headless"
+TEXT_ROLES = {"label", "static", "paragraph", "heading", "text", "list item", "link", "table cell"}
+QUIET = {"filler", "panel", "section", "application", "scroll pane", "unknown", "redundant object", "generic", "grouping"}
+
+
+def run(*a): return subprocess.run(a, capture_output=True, text=True, timeout=15).stdout
+def hj(what): return json.loads(run("hyprctl", what, "-j"))
+def lua(s): return "[==[" + s + "]==]"
+
+
+def dispatch(s):
+    out = run("hyprctl", "dispatch", s).strip()
+    if out != "ok":
+        sys.exit(f"hyprctl: {out}\n  {s}")
+
+
+def find(q):
+    ws = [w for w in hj("clients") if w["mapped"]]
+    hit = [w for w in ws if w["stableId"] == q] or \
+          [w for w in ws if q.lower() in w["class"].lower() or q.lower() in w["title"].lower()]
+    if len(hit) != 1:
+        sys.exit(f"{len(hit)} windows match {q!r}" + "".join("\n  " + line(w) for w in hit or ws))
+    return hit[0]
+
+
+def line(w): return f'{w["stableId"]}  {w["workspace"]["name"]:<17} {w["class"][:40]}  {w["title"][:90]!r}'
+
+
+def guard(w, shared):
+    if not shared and hj("activewindow").get("address") == w["address"]:
+        sys.exit("the owner is using this window right now; wait, or pass --shared if they asked for it")
+
+
+def prop(w, value):
+    """render_unfocused keeps a window drawing while nobody can see it."""
+    dispatch(f'hl.dsp.window.set_prop({{ prop = "render_unfocused", value = "{value}", window = "address:{w["address"]}" }})')
+
+
+def move(w, ws):
+    dispatch(f'hl.dsp.window.move({{ workspace = "{ws}", follow = false, window = "address:{w["address"]}" }})')
+
+
+# --- accessibility tree -------------------------------------------------------------------------
+
+def atspi():
+    global Atspi, GLib
+    import gi
+    gi.require_version("Atspi", "2.0")
+    from gi.repository import Atspi, GLib
+    GLib.log_set_handler("atspi", GLib.LogLevelFlags.LEVEL_WARNING, lambda *_: None)  # noise about apps that quit
+
+
+def enable_a11y():
+    """Off, apps started now would have no element tree."""
+    run("gdbus", "call", "--session", "--dest", "org.a11y.Bus", "--object-path", "/org/a11y/bus", "--method",
+        "org.freedesktop.DBus.Properties.Set", "org.a11y.Status", "IsEnabled", "<true>")
+
+
+def kids(o):
+    try:
+        return [o.get_child_at_index(i) for i in range(min(o.get_child_count(), 3000))]
+    except GLib.Error:
+        return []
+
+
+def frame(w):
+    frames = [f for a in kids(Atspi.get_desktop(0)) if a and a.get_process_id() == w["pid"] for f in kids(a) if f]
+    same = [f for f in frames if f.get_name() == w["title"]] or \
+           [f for f in frames if f.get_name() and f.get_name() in w["title"]]
+    if len(same) == 1:
+        return same[0]
+    twins = sorted(c["stableId"] for c in hj("clients") if c["pid"] == w["pid"] and c["title"] == w["title"])
+    if same and len(same) == len(twins):  # both lists are in the order the windows were opened
+        return same[twins.index(w["stableId"])]
+    if len(frames) == 1:
+        return frames[0]
+    if not frames:
+        sys.exit("this app exposes no elements. It was probably started while accessibility was off, so it needs a restart "
+                 "(ask the owner if it is theirs). `shot` and `key` still work.")
+    sys.exit(f"cannot tell which of this app's {len(frames)} windows is {w['title']!r}; its title may just have changed, so try again")
+
+
+def info(o):
+    st = o.get_state_set()
+    has = lambda s: st.contains(getattr(Atspi.StateType, s))
+    role, acts = o.get_role_name(), o.get_action_iface()
+    n = {"role": role, "name": (o.get_name() or "").strip(), "showing": has("SHOWING"), "visible": has("VISIBLE"), "text": ""}
+    n["edit"] = has("EDITABLE") or bool(o.get_editable_text_iface())
+    n["act"] = bool(acts) and Atspi.Action.get_n_actions(o) > 0 and role not in ("label", "static")
+    n["flags"] = [s.lower() for s in ("FOCUSED", "CHECKED", "SELECTED", "EXPANDED") if has(s)]
+    if has("SENSITIVE") is False and (n["act"] or n["edit"]):
+        n["flags"].append("disabled")
+    if role == "password text":
+        n["text"] = "(hidden)"
+    elif (n["edit"] or role in TEXT_ROLES) and o.get_text_iface():
+        n["text"] = Atspi.Text.get_text(o, 0, min(Atspi.Text.get_character_count(o), 2000)).replace("\ufffc", "").strip()
+    try:
+        e = Atspi.Component.get_extents(o, Atspi.CoordType.WINDOW)
+        n["box"] = [e.x, e.y, e.width, e.height]
+    except GLib.Error:
+        n["box"] = None
+    return n
+
+
+def tree(w):
+    out = []
+
+    def walk(o, path, above, tab=True):
+        try:
+            n = info(o)
+        except GLib.Error:  # it disappeared while we were reading
+            return
+        said = n["name"] or n["text"]
+        if n["role"] == "document web" and not n["showing"]:
+            tab = bool(n["name"]) and w["title"].startswith(n["name"])
+        n["path"], n["tab"] = path, tab
+        n["useful"] = n["edit"] or (n["act"] and (n["role"] not in QUIET or bool(said))) or (bool(said) and said != above)
+        out.append(n)
+        for i, k in enumerate(kids(o)):
+            if k:
+                walk(k, path + [i], said or above, tab)
+    walk(frame(w), [], "")
+    # Zen and Firefox call everything "not showing" while their workspace is out of view; then go by the current tab
+    asleep = not any(n["showing"] for n in out[1:])
+    for n in out:
+        n["keep"] = n["useful"] and (n["visible"] and n["tab"] if asleep else n["showing"])
+    return out
+
+
+def kitty(w, *a, **k):
+    """Terminals have no elements. Kitty started by `open` answers on its own socket instead."""
+    sock = CACHE / f'kitty-{w["pid"]}'
+    if sock.exists():
+        return subprocess.run(["kitten", "@", "--to", f"unix:{sock}", *a], capture_output=True, text=True, timeout=10, **k)
+
+
+def cache(w): return CACHE / f'{w["stableId"]}.json'
+
+
+def see(w, find_text="", everything=False):
+    if screen := kitty(w, "get-text"):
+        return print(line(w), screen.stdout.rstrip() or screen.stderr, sep="\n")
+    nodes = tree(w)
+    CACHE.mkdir(mode=0o700, exist_ok=True)
+    cache(w).write_text(json.dumps([{k: n[k] for k in ("path", "role", "name", "box", "showing")} for n in nodes]))
+    print(line(w))
+    for i, n in enumerate(nodes):
+        text = n["text"] if n["text"] != n["name"] else ""
+        if not (n["keep"] or everything) or find_text.lower() not in f'{n["role"]} {n["name"]} {text}'.lower():
+            continue
+        print(f'{i:>4} {n["role"]}' + (f' {n["name"][:200]!r}' if n["name"] else "") + (f" = {text[:300]!r}" if text else "")
+              + (f' [{", ".join(n["flags"])}]' if n["flags"] else ""))
+
+
+def element(w, ref):
+    if not cache(w).exists():
+        sys.exit("run `headless see` on this window first")
+    nodes = json.loads(cache(w).read_text())
+    if "," in ref:
+        x, y = map(int, ref.split(","))
+        hit = [n for n in nodes if n["showing"] and (b := n["box"]) and b[0] <= x < b[0] + b[2] and b[1] <= y < b[1] + b[3]]
+        if not hit:
+            sys.exit("no element there")
+        want = min(reversed(hit), key=lambda n: n["box"][2] * n["box"][3])
+    else:
+        want = nodes[int(ref)]
+    o = frame(w)
+    for i in want["path"]:
+        o = o.get_child_at_index(i) if i < o.get_child_count() else None
+        if not o:
+            break
+    if not o or o.get_role_name() != want["role"] or (o.get_name() or "").strip() != want["name"]:
+        sys.exit("the window changed since `see`; run it again")
+    return o
+
+
+def click(w, ref):
+    o = element(w, ref)
+    while o and "," in ref and not (o.get_action_iface() and Atspi.Action.get_n_actions(o)
+                                    and o.get_role_name() not in ("label", "static")):
+        o = o.get_parent()  # the text inside a button is not the button
+    if not o or not o.get_action_iface() or not Atspi.Action.get_n_actions(o):
+        sys.exit("that element cannot be pressed; try `key`, or `show` the window to the owner")
+    what = f"{o.get_role_name()} {o.get_name()!r}"
+    if not Atspi.Action.do_action(o, 0):
+        sys.exit(f"{what} refused the press")
+    print("pressed", what)
+
+
+def type_(w, ref, text):
+    o = element(w, ref)
+    if text == "-":
+        text = sys.stdin.read().rstrip("\n")
+    if not o.get_editable_text_iface() and not o.get_state_set().contains(Atspi.StateType.EDITABLE):
+        sys.exit("that element is not a text field")
+    secret = o.get_role_name() == "password text"
+    holds = lambda: Atspi.Text.get_text(o, 0, Atspi.Text.get_character_count(o))
+    same = lambda: " ".join(holds().split()) == " ".join(text.split())
+    before = "" if secret else holds()
+    try:
+        done = Atspi.EditableText.set_text_contents(o, text)
+    except GLib.Error:
+        done = False
+    time.sleep(0.2)
+    if not secret and not same() and holds() not in ("", before):  # e.g. Zen turns a leading "? " into its search mode
+        return print(f"typed; the app changed it to {holds()[:200]!r}")
+    if not (done if secret else same()):  # Chromium and Electron only take real input
+        if not Atspi.Component.grab_focus(o) and not Atspi.Action.do_action(o, 0):
+            sys.exit("the field refused focus")
+        time.sleep(0.2)
+        if not o.get_state_set().contains(Atspi.StateType.FOCUSED):
+            sys.exit("the field did not get focus; nothing typed")
+        enter(w, text)
+        time.sleep(0.3)
+    got = "" if secret else holds()
+    if not secret and not same():
+        sys.exit(f"the field did not take the text; it now holds {got[:200]!r}")
+    print("typed; password fields cannot be read back, check with `shot`" if secret else "typed")
+
+
+def press(w, mods, k):
+    dispatch(f'hl.dsp.send_shortcut({{ mods = "{mods}", key = {lua(k)}, window = "address:{w["address"]}" }})')
+
+
+def key(w, combos):
+    for c in combos:
+        *mods, k = c.split("+") if c != "+" else ["plus"]
+        press(w, " ".join(m.upper() for m in mods), k)
+        time.sleep(0.05)
+    print("sent")
+
+
+PLAIN = dict(zip(" `-=[]\\;',./", "space grave minus equal bracketleft bracketright backslash semicolon apostrophe comma period slash".split()))
+SHIFTED = dict(zip('~!@#$%^&*()_+{}|:"<>?', "grave 1 2 3 4 5 6 7 8 9 0 minus equal bracketleft bracketright backslash "
+                   "semicolon apostrophe comma period slash".split()))
+
+
+def enter(w, text, replace=True):
+    """Type into the focused field using input sent to this window only. Paste is no way out: a hidden window is never offered the clipboard."""
+    if not all(c == "\n" or " " <= c <= "~" for c in text) or \
+            not all("English" in k["active_keymap"] for k in hj("devices")["keyboards"] if k["main"]):
+        sys.exit("this app only takes key presses, which work for English text while the owner's keyboard is on English. "
+                 "Nothing typed")
+    if replace:
+        press(w, "CTRL", "a")
+        if not text:
+            return press(w, "", "BackSpace")
+    for c in text:
+        if c == "\n": press(w, "SHIFT", "Return")  # plain Return would send a chat message
+        elif c in SHIFTED: press(w, "SHIFT", SHIFTED[c])
+        elif c.isupper(): press(w, "SHIFT", c.lower())
+        else: press(w, "", PLAIN.get(c, c))
+
+
+# --- windows ------------------------------------------------------------------------------------
+
+def shot(w, file):
+    off_screen = w["workspace"]["name"] not in [m["activeWorkspace"]["name"] for m in hj("monitors")]
+    if off_screen:
+        prop(w, "1")
+        time.sleep(0.4)
+    r = subprocess.run(["grim", "-T", w["stableId"], file], capture_output=True, text=True, timeout=10)
+    if off_screen and w["workspace"]["name"] != HIDDEN:
+        prop(w, "unset")
+    if r.returncode:
+        sys.exit(f"grim: {r.stderr}")
+    print("saved", file)
+
+
+def quiet():
+    """Silence must be ready before the app can make a sound."""
+    ready = CACHE / "quiet.ready"
+    CACHE.mkdir(mode=0o700, exist_ok=True)
+    if run("systemctl", "--user", "is-active", "headless-quiet").strip() != "active":
+        ready.unlink(missing_ok=True)
+        run("systemd-run", "--user", "--collect", "--unit=headless-quiet", "-p", "KillMode=mixed", sys.executable,
+            str(Path(__file__).resolve().parent / "quiet.py"))
+    for _ in range(100):
+        if ready.exists():
+            return
+        time.sleep(0.05)
+    sys.exit("could not silence hidden windows; see: journalctl --user -u headless-quiet")
+
+
+def app_command(words):
+    """(command line, names its windows may carry)"""
+    import shlex
+    import gi
+    gi.require_version("Gio", "2.0")
+    from gi.repository import Gio
+    called = lambda a, n: n.lower() in (a.get_id().lower(), a.get_id().lower().removesuffix(".desktop"), a.get_name().lower())
+    clean = lambda c: re.sub(r"\s(@@u?|%[a-zA-Z])(?=\s|$)", "", c)
+    new_window = lambda a: next((x for x in ("new-blank-window", "new-window", "new-empty-window") if x in a.list_actions()), None)
+    apps = sorted(Gio.AppInfo.get_all(), key=lambda a: not new_window(a))  # some apps have several launchers
+    for n in range(len(words), 0, -1):
+        for a in apps:
+            if not called(a, " ".join(words[:n])):
+                continue
+            names = {a.get_id().removesuffix(".desktop").lower(), (a.get_startup_wm_class() or "").lower()} - {""}
+            cmd, extra = clean(a.get_commandline()), words[n:]
+            names.add(os.path.basename(shlex.split(cmd)[0]).lower())
+            if any(belongs(w, names) for w in hj("clients")):  # running: ask it for another window, or it reuses the owner's
+                act = new_window(a)
+                f = Gio.DesktopAppInfo.new(a.get_id())
+                key = __import__("gi.repository.GLib", fromlist=["GLib"]).KeyFile()
+                if act and f.get_filename():
+                    key.load_from_file(f.get_filename(), 0)
+                    cmd = clean(key.get_string(f"Desktop Action {act}", "Exec"))
+            return " ".join([cmd, *map(shlex.quote, extra)]), names
+    cmd = shlex.join(words) if len(words) > 1 else words[0]
+    return cmd, {os.path.basename(shlex.split(cmd)[0]).lower()}
+
+
+def belongs(w, names):
+    c = w["class"].lower()
+    return bool(c) and any(c == n or c in re.split(r"[-_.]", n) or n in re.split(r"[-_.]", c) for n in names)
+
+
+def catch(names, on):
+    """While on, new windows of this app go straight out of sight, even when an app that already runs opens them."""
+    classes = {re.escape(n) for n in names} | {re.escape(w["class"]) for w in hj("clients") if belongs(w, names)}
+    rule = f'name = "headless-catch", match = {{ class = {lua("(?i)^(" + "|".join(sorted(classes)) + ")$")} }}, ' \
+           f'workspace = "{HIDDEN} silent", no_initial_focus = true, render_unfocused = true, ' \
+           f'suppress_event = "activate activatefocus"' if on else 'name = "headless-catch", enabled = false'
+    if (out := run("hyprctl", "eval", f"hl.window_rule({{ {rule} }})").strip()) != "ok":
+        sys.exit(f"hyprctl: {out}")
+
+
+def open_(words):
+    cmd, names = app_command(words)
+    if names & {"kitty"}:
+        cmd = re.sub(r"^(\S*kitty)", rf"\1 --listen-on unix:{CACHE}/kitty-{{kitty_pid}}", cmd)
+    enable_a11y()
+    quiet()
+    before = {w["stableId"] for w in hj("clients")}
+    mine, end = {}, time.time() + 30
+    catch(names, True)
+    try:
+        dispatch(f'hl.dsp.exec_cmd({lua("env HEADLESS=1 " + cmd)}, {{ workspace = "{HIDDEN} silent", no_initial_focus = true, render_unfocused = true }})')
+        while time.time() < end:
+            time.sleep(0.05)
+            for w in hj("clients"):
+                if w["stableId"] in before or w["stableId"] in mine or not w["mapped"]:
+                    continue
+                if w["workspace"]["name"] != HIDDEN:
+                    if w["pid"] not in {m["pid"] for m in mine.values()} and not belongs(w, names):
+                        continue  # something the owner opened meanwhile
+                    move(w, HIDDEN)
+                    prop(w, "1")
+                if not mine:
+                    end = time.time() + 2.5  # some apps open more than one
+                mine[w["stableId"]] = w
+    finally:
+        catch(names, False)
+    if not mine:
+        sys.exit("no window within 30 s. If the app is already running it may have reused its window: see `headless list`")
+    print("\n".join(line(w) for w in hj("clients") if w["stableId"] in mine))
+
+
+def show(ws, say, on):
+    if on == "empty":
+        used = {w["workspace"]["name"] for w in hj("clients")}
+        on = next((n for n in "564321" if n not in used), None) or sys.exit("no empty workspace")
+    here = hj("activeworkspace")
+    if here["hasfullscreen"]:
+        sys.exit("the owner has something fullscreen; not covering it. Try again later")
+    for w in ws:
+        move(w, on or here["name"])
+        prop(w, "unset")
+    if on:
+        dispatch(f'hl.dsp.focus({{ window = "address:{ws[0]["address"]}" }})')
+    run("notify-send", "-a", "Headless", "Your turn: " + ", ".join(w["title"][:60] for w in ws), say)
+    print("shown on workspace", on or here["name"])
+
+
+def main():
+    a = sys.argv[1:]
+    if not a:
+        sys.exit(__doc__)
+    cmd, a = a[0], a[1:]
+    if cmd == "open" and a:
+        return open_(a)
+
+    def opt(flag, value=True):
+        if flag not in a:
+            return "" if value else False
+        i = a.index(flag)
+        a.pop(i)
+        return a.pop(i) if value else True
+    # text typed into a field is never read as an option
+    tail = [a.pop()] if cmd == "type" and len(a) > 1 else []
+    shared, everything = opt("--shared", False), opt("--all", False)
+    find_text, file, say = opt("--find"), opt("--shot"), opt("--say")
+    on = opt("--on")
+    if cmd == "list":
+        return print("\n".join(line(w) for w in hj("clients") if w["mapped"]))
+    if not a or cmd not in ("see", "shot", "click", "type", "key", "show", "hide", "close"):
+        sys.exit(__doc__)
+    if cmd in ("show", "hide", "close"):
+        ws = [find(q) for q in a]
+        if cmd == "show":
+            return show(ws, say, on)
+        if cmd == "hide":
+            quiet()
+        for w in ws:
+            guard(w, shared)
+            if cmd == "close" and not shared and w["workspace"]["name"] != HIDDEN:
+                sys.exit(f"not hidden, so it is the owner's: {line(w)}\nNot closing it; --shared if they asked for that")
+            if cmd == "hide":
+                move(w, HIDDEN)
+                prop(w, "1")
+            else:
+                dispatch(f'hl.dsp.window.close({{ window = "address:{w["address"]}" }})')
+        return print("ok")
+    w, a = find(a[0]), a[1:] + tail
+    if cmd in ("click", "type", "key"):
+        guard(w, shared)
+    if cmd in ("see", "click") or len(a) == 2:
+        atspi()
+    if cmd == "see":
+        see(w, find_text, everything)
+        if file:
+            shot(w, file)
+    elif cmd == "shot" and len(a) == 1: shot(w, a[0])
+    elif cmd == "click" and len(a) == 1: click(w, a[0])
+    elif cmd == "type" and len(a) == 2: type_(w, *a)
+    elif cmd == "type" and len(a) == 1:
+        text = sys.stdin.read().rstrip("\n") if a[0] == "-" else a[0]
+        kitty(w, "send-text", "--stdin", input=text) or enter(w, text, replace=False)
+        print("typed")
+    elif cmd == "key" and a: key(w, a)
+    else: sys.exit(__doc__)
+
+
+main()
