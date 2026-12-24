@@ -32,8 +32,8 @@ $H show 18000157 --on 5 --say "Pick a seat, then press Pay"     # hand it over a
 - Hidden windows are silent even though mixers list them as unmuted at 100%. Nothing to check or mute yourself.
 
 ## Rules
-- Prefer `click` and `type <win> <n>` over `key`. Each key makes the owner's window lose focus for an instant: their typing
-  is safe, but an open menu may close.
+- Prefer `click` and `type <win> <n>` over `key`. Keys leave the owner's focus and menus alone, except when their active
+  window belongs to the same app: focus then moves for an instant, and a key waits up to 20 s for an open menu to close.
 - Open your own window. Don't work in a window the owner already had open unless the task is about that window.
 - In the owner's browser, never close, reload or navigate tabs you did not open.
 - `show` without `--on` never takes focus. Use `--on 5` or `--on empty` only when the owner has to act or asked for it.

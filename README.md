@@ -25,19 +25,22 @@ ln -s ~/.agents/skills/headless-mode ~/.claude/skills/headless-mode     # the sa
 ```
 
 Needs Hyprland with Lua config (tested on 0.57), PipeWire with WirePlumber, `grim` with `-T`, at-spi2-core,
-python-gobject, `systemd --user` and `notify-send`.
+python-gobject, `systemd --user`, `notify-send`, and `g++` with `pkg-config` and the Hyprland headers.
 
 ## How it works
 
 - **Hiding:** a special workspace, plus a temporary window rule while an app opens. `render_unfocused` keeps it drawing.
-- **Reading and pressing:** AT-SPI, the accessibility interface. Keys go to one window with Hyprland's `send_shortcut`.
+- **Reading and pressing:** AT-SPI, the accessibility interface. Keys go to one window through a small
+  Hyprland plugin, `skill/keys.cpp`, so your window keeps focus. It is built and loaded on first use, which reloads the Hyprland config.
 - **Silence:** `skill/quiet.py` sets PipeWire's `softMute` on streams of hidden windows. It starts and ends by itself.
 
 ## Limits
 
 - Apps started while accessibility was off expose no elements until they restart.
 - Chromium and Electron text fields take English only.
-- Each `key` makes your window lose focus for an instant. Typing is safe, but an open menu may close.
+- If your active window belongs to the same app as the hidden one, each key moves focus for an instant. Typing is safe,
+  and keys wait while you have a menu open.
+- Without `g++`, `pkg-config` and the Hyprland headers, keys fall back to `send_shortcut`, which can close an open menu.
 - Games, canvases and drag-and-drop need a real mouse.
 - An agent using this acts as you, in your signed-in apps. Only give it to agents you trust with that.
 

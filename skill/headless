@@ -20,10 +20,11 @@ Hidden windows make no sound; `show` gives the sound back.
 <win> is an id from `list`, or part of a class or title that matches exactly one window.
 click/type/key/hide/close refuse the window the owner is using right now; --shared overrides.
 """
-import json, os, re, subprocess, sys, time
+import hashlib, json, os, re, subprocess, sys, time
 from pathlib import Path
 
 HIDDEN = "special:headless"
+keys_ok = True
 CACHE = Path(os.environ["XDG_RUNTIME_DIR"]) / "headless"
 TEXT_ROLES = {"label", "static", "paragraph", "heading", "text", "list item", "link", "table cell"}
 QUIET = {"filler", "panel", "section", "application", "scroll pane", "unknown", "redundant object", "generic", "grouping"}
@@ -244,8 +245,40 @@ def type_(w, ref, text):
     print("typed; password fields cannot be read back, check with `shot`" if secret else "typed")
 
 
+def load_keys():
+    """Build keys.cpp for the running Hyprland and load it. False if that fails: send_shortcut still works, but takes focus."""
+    src = Path(__file__).resolve().with_name("keys.cpp")
+    version = hashlib.sha256(run("hyprctl", "version").encode() + src.read_bytes()).hexdigest()[:16]
+    lib = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "headless" / f"keys-{version}.so"
+    try:
+        if not lib.exists():
+            lib.parent.mkdir(parents=True, exist_ok=True)
+            tmp = lib.with_suffix(f".{os.getpid()}")
+            flags = run("pkg-config", "--cflags", "hyprland").split()
+            subprocess.run(["g++", "-shared", "-fPIC", "-std=c++26", "-O2", *flags, str(src), "-o", str(tmp)],
+                           check=True, capture_output=True, timeout=120)
+            tmp.rename(lib)
+        run("hyprctl", "plugin", "load", str(lib))
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "headless-keys" in run("hyprctl", "plugin", "list")
+
+
 def press(w, mods, k):
-    dispatch(f'hl.dsp.send_shortcut({{ mods = "{mods}", key = {lua(k)}, window = "address:{w["address"]}" }})')
+    global keys_ok
+    for _ in range(100):
+        out = run("hyprctl", "headless-key", w["address"], k, *mods.split()).strip() if keys_ok else ""
+        if out == "ok":
+            return
+        if out == "menu open":  # the owner's, in another window of this app: a key would close it
+            time.sleep(0.2)
+        elif out == "unknown request":
+            keys_ok = load_keys()
+        elif keys_ok:
+            sys.exit(f"{k}: {out}")
+        else:
+            return dispatch(f'hl.dsp.send_shortcut({{ mods = "{mods}", key = {lua(k)}, window = "address:{w["address"]}" }})')
+    sys.exit(f"the owner has had a menu open in this app for 20 s, and keys would close it. Stopped before {k!r}; try again later")
 
 
 def key(w, combos):
