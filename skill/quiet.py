@@ -1,4 +1,4 @@
-"""Keeps hidden windows silent, and hides late windows of apps that were started hidden. Started by `headless`, ends by itself when no window is hidden.
+"""Keeps hidden windows silent, and drawing. Started by `headless`, ends by itself when no window is hidden.
 
 Uses each stream's softMute, which nothing remembers. Do not mute or move streams instead: WirePlumber and Arctis Sound
 Manager save that under the app's name, and the owner's own windows of the same app go silent later on.
@@ -24,19 +24,11 @@ def clients():
 def dispatch(lua): subprocess.run(["hyprctl", "dispatch", lua], capture_output=True)
 
 
-def started_hidden(pid):
-    try:
-        young = time.time() - os.stat(f"/proc/{pid}").st_ctime < 30
-        return young and b"HEADLESS=1" in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
-    except OSError:
-        return False
-
-
 class Quiet:
     def __init__(self):
         self.obj, self.born, self.silent, self.titles, self.sent = {}, {}, {}, {}, {}
         self.start = time.time()
-        self.known, self.shown = {w["stableId"] for w in clients()}, set()
+        self.drawing = set()
         self.cli = subprocess.Popen(["pw-cli"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True)
 
     def update(self, items):
@@ -72,22 +64,13 @@ class Quiet:
     def step(self, again):
         """Returns True while some window is hidden."""
         ws = clients()
-        out = {w["pid"] for w in ws if w["workspace"]["name"] != HIDDEN and w["stableId"] in self.known}
-        own = {w["pid"] for w in ws if w["workspace"]["name"] == HIDDEN} - out  # every window it had is hidden
-        for w in ws:
-            if w["stableId"] not in self.known and w["workspace"]["name"] != HIDDEN and w["pid"] not in self.shown \
-                    and (started_hidden(w["pid"]) or w["pid"] in own):  # an app that restarted itself, or a late dialog
-                where = f'window = "address:{w["address"]}"'
-                dispatch(f'hl.dsp.window.move({{ workspace = "{HIDDEN}", follow = false, {where} }})')
-                dispatch(f'hl.dsp.window.set_prop({{ prop = "render_unfocused", value = "1", {where} }})')
-                w["workspace"]["name"] = HIDDEN
-            elif w["workspace"]["name"] != HIDDEN:
-                self.shown.add(w["pid"])  # handed to the owner: from now on its windows are theirs
-            self.known.add(w["stableId"])
         hid = [w for w in ws if w["workspace"]["name"] == HIDDEN]
         seen = [w for w in ws if w["workspace"]["name"] != HIDDEN]
         for w in hid:
+            if w["stableId"] not in self.drawing:  # a dialog the plugin put here
+                dispatch(f'hl.dsp.window.set_prop({{ prop = "render_unfocused", value = "1", window = "address:{w["address"]}" }})')
             self.titles.setdefault(w["pid"], set()).add(w["title"])
+        self.drawing = {w["stableId"] for w in hid}
         now = time.time()
         for n in [o for o in self.obj.values() if o.get("type") == "PipeWire:Interface:Node" and o.get("info")]:
             p, i = n["info"].get("props") or {}, n["id"]

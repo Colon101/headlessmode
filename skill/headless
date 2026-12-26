@@ -8,6 +8,14 @@
                                        numbered elements of the window, and optionally a picture
   headless shot <win> <file.png>       picture only
   headless click <win> <n | x,y>       press element n, or the element at picture position x,y
+  headless click <win> <n | x,y> --mouse [--right]
+                                       the same with a real mouse click, hidden windows only. For what ignores a plain
+                                       click: file pickers and "attach" buttons, some downloads, canvases
+  headless press <win> <name> [--wait SECONDS] [--menu]
+                                       press the button with exactly this name, no `see` needed. --wait: until it appears;
+                                       --menu: open its right-click menu instead
+  headless live <win> on|off           keep a window working while it is on a workspace nobody looks at. Without this such a
+                                       window is frozen: `see` is out of date and presses wait. Turn it off afterwards
   headless type <win> <n> <text>       replace the text of element n ("-" reads stdin: use it for secrets)
   headless type <win> <text>           type at the cursor, e.g. in a terminal (then: key <win> Return)
   headless key <win> <keys...>         e.g. Return  CTRL+s  ALT+Left
@@ -18,7 +26,7 @@
 
 Hidden windows make no sound; `show` gives the sound back.
 <win> is an id from `list`, or part of a class or title that matches exactly one window.
-click/type/key/hide/close refuse the window the owner is using right now; --shared overrides.
+click/press/type/key/hide/close refuse the window the owner is using right now; --shared overrides.
 """
 import hashlib, json, os, re, subprocess, sys, time
 from pathlib import Path
@@ -214,6 +222,67 @@ def click(w, ref):
     print("pressed", what)
 
 
+def mouse(w, ref, right):
+    if w["workspace"]["name"] != HIDDEN:
+        sys.exit("a real click needs a hidden window: `hide` it first")
+    if "," in ref:
+        x, y = map(int, ref.split(","))
+    else:
+        atspi()
+        o = element(w, ref)
+        try:
+            Atspi.Component.scroll_to(o, Atspi.ScrollType.ANYWHERE)
+            time.sleep(0.2)
+        except GLib.Error:
+            pass
+        e = Atspi.Component.get_extents(o, Atspi.CoordType.WINDOW)
+        x, y = e.x + e.width // 2, e.y + e.height // 2
+        if e.width < 1 or not (0 <= x < w["size"][0] and 0 <= y < w["size"][1]):
+            sys.exit("that element is not in view; scroll to it first, or look with `shot`")
+    if plugin("headless-click 0 0 0") != "no such window" and not load_plugin():  # not there, or from an older version
+        sys.exit("a real click needs the Hyprland plugin, and it did not load. Nothing clicked")
+    for _ in range(100):
+        out = plugin(f'headless-click {w["address"]} {x} {y}' + " right" * right)
+        if out not in ("menu open", "owner busy"):  # they are using another window of this app
+            break
+        time.sleep(0.2)
+    else:
+        sys.exit("the owner has been typing or had a menu open in this app for 20 s. Nothing clicked; try again later")
+    if out != "ok":
+        sys.exit(f"nothing clicked: {out}")
+    time.sleep(0.4)
+    print(f"clicked at {x},{y}")
+
+
+def press_named(w, name, wait, menu):
+    """For scripts: the name stays the same while element numbers change with every redraw."""
+    def walk(o, depth=0):
+        try:
+            if (o.get_name() or "").strip() == name and o.get_action_iface() and Atspi.Action.get_n_actions(o) \
+                    and o.get_role_name() not in ("label", "static"):
+                yield o
+        except GLib.Error:
+            return
+        for k in kids(o):
+            if k and depth < 80:
+                yield from walk(k, depth + 1)
+    end = time.time() + wait
+    while True:
+        for o in walk(frame(w)):
+            st = o.get_state_set()
+            if not st.contains(Atspi.StateType.SENSITIVE):
+                continue
+            acts = [Atspi.Action.get_action_name(o, i) for i in range(Atspi.Action.get_n_actions(o))]
+            if menu and "showContextMenu" not in acts:
+                sys.exit(f"{name!r} has no right-click menu; it offers: {', '.join(acts)}")
+            if Atspi.Action.do_action(o, acts.index("showContextMenu") if menu else 0):
+                return print("pressed", o.get_role_name(), repr(name))
+            sys.exit(f"{name!r} refused the press")
+        if time.time() >= end:
+            sys.exit(f"no button named {name!r} that can be pressed")
+        time.sleep(0.15)
+
+
 def type_(w, ref, text):
     o = element(w, ref)
     if text == "-":
@@ -245,11 +314,12 @@ def type_(w, ref, text):
     print("typed; password fields cannot be read back, check with `shot`" if secret else "typed")
 
 
-def load_keys():
-    """Build keys.cpp for the running Hyprland and load it. False if that fails: send_shortcut still works, but takes focus."""
-    src = Path(__file__).resolve().with_name("keys.cpp")
+def load_plugin():
+    """Build plugin.cpp for the running Hyprland and load it. False if that fails: everything still works, but keys take
+    focus and dialogs of hidden apps open in front of the owner."""
+    src = Path(__file__).resolve().with_name("plugin.cpp")
     version = hashlib.sha256(run("hyprctl", "version").encode() + src.read_bytes()).hexdigest()[:16]
-    lib = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "headless" / f"keys-{version}.so"
+    lib = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "headless" / f"plugin-{version}.so"
     try:
         if not lib.exists():
             lib.parent.mkdir(parents=True, exist_ok=True)
@@ -258,10 +328,21 @@ def load_keys():
             subprocess.run(["g++", "-shared", "-fPIC", "-std=c++26", "-O2", *flags, str(src), "-o", str(tmp)],
                            check=True, capture_output=True, timeout=120)
             tmp.rename(lib)
+        for old in [p for g in ("keys-*.so", "plugin-*.so") for p in lib.parent.glob(g) if p != lib]:
+            run("hyprctl", "plugin", "unload", str(old))
         run("hyprctl", "plugin", "load", str(lib))
     except (OSError, subprocess.SubprocessError):
         pass
-    return "headless-keys" in run("hyprctl", "plugin", "list")
+    return plugin("headless-acted 0") == "ok"
+
+
+def plugin(request): return run("hyprctl", *request.split()).strip()
+
+
+def acting(w="0"):
+    """Tell the plugin that whatever opens next is the agent's doing. Loads the plugin if it is not there."""
+    if plugin(f"headless-acted {w}") != "ok" and not load_plugin():
+        print("warning: the Hyprland plugin did not load, so dialogs of hidden apps can open in front of the owner", file=sys.stderr)
 
 
 def press(w, mods, k):
@@ -273,7 +354,7 @@ def press(w, mods, k):
         if out == "menu open":  # the owner's, in another window of this app: a key would close it
             time.sleep(0.2)
         elif out == "unknown request":
-            keys_ok = load_keys()
+            keys_ok = load_plugin()
         elif keys_ok:
             sys.exit(f"{k}: {out}")
         else:
@@ -390,6 +471,7 @@ def open_(words):
     if names & {"kitty"}:
         cmd = re.sub(r"^(\S*kitty)", rf"\1 --listen-on unix:{CACHE}/kitty-{{kitty_pid}}", cmd)
     enable_a11y()
+    acting()
     quiet()
     before = {w["stableId"] for w in hj("clients")}
     mine, end = {}, time.time() + 30
@@ -450,10 +532,11 @@ def main():
     tail = [a.pop()] if cmd == "type" and len(a) > 1 else []
     shared, everything = opt("--shared", False), opt("--all", False)
     find_text, file, say = opt("--find"), opt("--shot"), opt("--say")
-    on = opt("--on")
+    on, wait, menu = opt("--on"), float(opt("--wait") or 0), opt("--menu", False)
+    real, right = opt("--mouse", False), opt("--right", False)
     if cmd == "list":
         return print("\n".join(line(w) for w in hj("clients") if w["mapped"]))
-    if not a or cmd not in ("see", "shot", "click", "type", "key", "show", "hide", "close"):
+    if not a or cmd not in ("see", "shot", "click", "press", "live", "type", "key", "show", "hide", "close"):
         sys.exit(__doc__)
     if cmd in ("show", "hide", "close"):
         ws = [find(q) for q in a]
@@ -472,9 +555,16 @@ def main():
                 dispatch(f'hl.dsp.window.close({{ window = "address:{w["address"]}" }})')
         return print("ok")
     w, a = find(a[0]), a[1:] + tail
-    if cmd in ("click", "type", "key"):
+    if cmd == "live" and a in (["on"], ["off"]):
+        if w["workspace"]["name"] != HIDDEN:  # hidden ones always are
+            prop(w, "1" if a == ["on"] else "unset")
+        return print("ok")
+    if cmd in ("click", "press", "type", "key"):
         guard(w, shared)
-    if cmd in ("see", "click") or len(a) == 2:
+        acting(w["address"])
+    if cmd == "click" and real and len(a) == 1:
+        return mouse(w, a[0], right)
+    if cmd in ("see", "click", "press") or len(a) == 2:
         atspi()
     if cmd == "see":
         see(w, find_text, everything)
@@ -482,6 +572,7 @@ def main():
             shot(w, file)
     elif cmd == "shot" and len(a) == 1: shot(w, a[0])
     elif cmd == "click" and len(a) == 1: click(w, a[0])
+    elif cmd == "press" and len(a) == 1: press_named(w, a[0], wait, menu)
     elif cmd == "type" and len(a) == 2: type_(w, *a)
     elif cmd == "type" and len(a) == 1:
         text = sys.stdin.read().rstrip("\n") if a[0] == "-" else a[0]

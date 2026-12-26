@@ -10,6 +10,7 @@ headless open zen "https://example.com"     # a hidden window of the browser you
 headless see <win> --find search            # numbered elements, from accessibility
 headless type <win> 42 "some text"
 headless click <win> 57
+headless click <win> 57 --mouse              # a real mouse click, for file pickers and the like
 headless show <win> --on 5                  # bring it to workspace 5, and you with it
 ```
 
@@ -30,18 +31,24 @@ python-gobject, `systemd --user`, `notify-send`, and `g++` with `pkg-config` and
 ## How it works
 
 - **Hiding:** a special workspace, plus a temporary window rule while an app opens. `render_unfocused` keeps it drawing.
-- **Reading and pressing:** AT-SPI, the accessibility interface. Keys go to one window through a small
-  Hyprland plugin, `skill/keys.cpp`, so your window keeps focus. It is built and loaded on first use, which reloads the Hyprland config.
+- **Reading and pressing:** AT-SPI, the accessibility interface. Keys go to one window without your window
+  losing focus.
+- **Real clicks:** browsers open a file picker only after a real click in an active window. `click --mouse` sends one to the
+  hidden window alone and tells its app, for up to a second, that the window is active. Your cursor does not move.
+- **Dialogs:** a file dialog or popup from a hidden app is hidden before it is drawn, even when a system service shows it.
+- **The plugin:** keys, real clicks and dialogs need a small Hyprland plugin, `skill/plugin.cpp`. It is built and loaded on
+  first use, which reloads the Hyprland config. It also keeps hidden windows full size however many there are.
 - **Silence:** `skill/quiet.py` sets PipeWire's `softMute` on streams of hidden windows. It starts and ends by itself.
 
 ## Limits
 
 - Apps started while accessibility was off expose no elements until they restart.
 - Chromium and Electron text fields take English only.
-- If your active window belongs to the same app as the hidden one, each key moves focus for an instant. Typing is safe,
-  and keys wait while you have a menu open.
-- Without `g++`, `pkg-config` and the Hyprland headers, keys fall back to `send_shortcut`, which can close an open menu.
-- Games, canvases and drag-and-drop need a real mouse.
+- If your active window belongs to the same app as the hidden one, each key or real click takes focus for
+  an instant. Typing is safe, and both wait while you have a menu open.
+- Without `g++`, `pkg-config` and the Hyprland headers there are no real clicks, keys fall back to
+  `send_shortcut`, which can close an open menu, and dialogs of hidden apps open in front of you.
+- Dragging and games need a real mouse, and real clicks do not reach X11 windows.
 - An agent using this acts as you, in your signed-in apps. Only give it to agents you trust with that.
 
 ## License
